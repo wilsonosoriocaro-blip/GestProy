@@ -19,7 +19,13 @@ Supuestos que hay que confirmar con el SQL:
 | Vista 2 `ValorRecaudado` | `ITR1.ReconSum` con signo según `ITR1.IsCredit` |
 | Vista 2 `EsRecibo` | `Y` si alguna línea de la misma `ReconNum` tiene `SrcObjTyp = 24` |
 
-**El repositorio ya tiene una aplicación.** GestProy hoy es el módulo de proyectos de TED, con el mismo stack que pide este sistema (Laravel 13, Livewire 4, Flux, PostgreSQL, spatie/permission, `audit_logs`, calendario de festivos de Colombia). Recomiendo construir el recaudo como un módulo nuevo dentro de esta misma app y reutilizar autenticación, roles, auditoría y calendario. Si prefieren una aplicación aparte, hay que decidirlo antes de la Fase 4.
+**Decidido: módulo dentro de GestProy.** El recaudo se construye como un módulo nuevo de esta app, al lado del de proyectos. Se reutilizan autenticación (Fortify), roles y permisos (spatie, con los enums `Role` y `Permission`), `audit_logs`, el layout de Flux y el calendario de festivos de Colombia. Lo propio del módulo va separado:
+
+- Código en `app/Services/Collection`, `app/Services/Sap`, `app/Models/Collection` y vistas en `resources/views/pages/collection`.
+- Rutas en `routes/collection.php` con prefijo `/recaudo`.
+- Permisos con prefijo `collection.*` y roles nuevos para el módulo (director financiero, director comercial, ejecutivo, analista de cartera). Un usuario de proyectos no ve nada de recaudo si no tiene esos permisos.
+- Tablas con los nombres del punto 8; ninguna choca con las de proyectos.
+- La conexión a HANA va como una conexión aparte en `config/database.php`, de solo lectura, y solo la usan los servicios `Sap*`.
 
 ---
 
