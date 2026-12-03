@@ -1,23 +1,59 @@
 # Control de Presupuesto de Recaudo: Fase 1, diagnóstico de las vistas SAP
 
-Estado: propuesta para revisión. No hay código todavía.
+Estado: propuesta para revisión, actualizada con el SQL real de las vistas. No hay código todavía.
 
-## 0. Antes de empezar: lo que falta
+## 0. Fuentes
 
-**El texto SQL de las dos vistas no llegó.** Solo tengo la lista de campos y las reglas descritas. Este diagnóstico se apoya en eso y en cómo funcionan las tablas estándar de SAP Business One (`JDT1`, `OITR`, `ITR1`, `ORCT`, `OCRD`, `OSLP`). Donde digo "probablemente" es porque necesito ver el SQL para confirmarlo. Con el SQL en mano reviso este documento antes de la Fase 2.
+El SQL de las dos vistas está versionado en `docs/recaudo/sql/`:
 
-Supuestos que hay que confirmar con el SQL:
-
-| Campo | Lo que asumo |
+| Archivo | Qué es |
 |---|---|
-| Vista 1 `SaldoAbierto` | `JDT1.BalDueDeb - JDT1.BalDueCred` de la línea del cliente |
-| Vista 1 `ImporteOriginal` | `JDT1.Debit - JDT1.Credit` |
-| Vista 1 `EjecutivoComercial` | `OSLP.SlpName` vía `OCRD.SlpCode` (ejecutivo **actual** del cliente, no el del documento) |
-| Vista 2 origen | `ITR1` (líneas de conciliación) unida a `OITR` (cabecera) |
-| Vista 2 `ClaveUnica` | `ITR1.TransId || '-' || ITR1.TransRowId` |
+| `vista-1-cartera-pendiente.sql` | Vista 1 original. No se toca: alimenta el Excel actual |
+| `vista-2-movimientos-recaudo.sql` | Vista 2 original. No se toca |
+| `vista-1-cartera-pendiente-app.sql` | Propuesta de vista nueva para la app (punto 7) |
+| `vista-2-movimientos-recaudo-app.sql` | Propuesta de vista nueva para la app (punto 7) |
+| `vistas-maestras-app.sql` | Propuesta: ejecutivos, clientes e historial de ejecutivo (`ACRD`) |
+
+Lo que el SQL confirmó de lo que había supuesto:
+
+| Campo | Cómo se calcula |
+|---|---|
+| Vista 1 `SaldoAbierto` | `JDT1.BalDueDeb - BalDueCred`, solo líneas con saldo redondeado a 2 decimales distinto de 0 |
+| Vista 1 `ImporteOriginal` | `JDT1.Debit - Credit` de la línea |
+| Vista 1 `EjecutivoComercial` | `OSLP.SlpName` por `OCRD.SlpCode`: el ejecutivo **actual** del cliente |
+| Vista 2 origen | `ITR1` + `OITR` (solo `Canceled = 'N'`) + `JDT1` + `OCRD` (solo clientes) |
 | Vista 2 `FechaRecaudo` | `OITR.ReconDate` |
-| Vista 2 `ValorRecaudado` | `ITR1.ReconSum` con signo según `ITR1.IsCredit` |
-| Vista 2 `EsRecibo` | `Y` si alguna línea de la misma `ReconNum` tiene `SrcObjTyp = 24` |
+| Vista 2 `ValorRecaudado` | `ABS(ITR1.ReconSum)` con el signo de la línea contable: débito positivo, crédito negativo. No usa `IsCredit` |
+| Vista 2 `EsRecibo` | `Y` si alguna línea de `ITR1` en la misma conciliación tiene `SrcObjTyp = '24'` |
+
+## 0.1 Hallazgos del SQL
+
+**Vista 1**
+
+1. **El ejecutivo es el actual del cliente y llega solo el nombre.** El `IFNULL(..., 'SIN EJECUTIVO')` casi nunca aplica: en B1 un cliente sin ejecutivo tiene `SlpCode = -1`, que sí existe en `OSLP` con un nombre tipo "-Ningún empleado del departamento de ventas-". La app tiene que tratar `-1` como "sin ejecutivo".
+2. **Un documento puede salir en varias filas y no es duplicado.** Una factura con condición de pago a cuotas genera una línea en `JDT1` por cuota, cada una con su vencimiento. `ClaveUnica` es distinta; `Documento` se repite. Para contar documentos se agrupa por `(ObjType, DocEntry)`, nunca por `Documento`.
+3. **"Saldo inicial" tapa otros tipos.** Todo lo que no sea 13, 14, 24 o 30 y no encuentre serie queda como "Saldo inicial": facturas de anticipo (203), pagos efectuados a clientes (46), etc. Para esos tipos `Documento` es el número del asiento, no el del documento. La vista para la app lo corrige.
+4. **`SaldoAbierto` no es "saldo vencido".** El comentario del Excel lo llama así, pero trae vencido, vigente y saldos a favor. En la app se llama saldo abierto.
+5. **`DiasVencidos`** es positivo si está vencido, negativo si falta para vencer y 0 si vence hoy. Se calcula con la fecha del servidor HANA en el momento de la consulta.
+6. **Sin filtro de cuenta.** Entra toda línea cuyo `ShortName` es un cliente, sea la cuenta de cartera, la de anticipos o cualquier otra asociada.
+7. **`SemanaSugerida` en detalle:**
+   - Semanas de lunes a domingo dentro del mes en curso (`WEEKDAY` de HANA da 0 para lunes).
+   - La semana 1 va del día 1 al primer domingo. Si el mes empieza en domingo, la semana 1 tiene un solo día. Puede existir "Semana 6".
+   - Todo lo que tenía fecha estimada antes del mes cae en "Semana 1". La semana 1 arrastra todo el atraso acumulado, de cualquier antigüedad.
+   - "Sin Vencer" significa fecha estimada después de fin de mes. Puede incluir documentos que ya vencieron: uno que vence el 25 tiene fecha estimada el 4 del mes siguiente. En la app se muestra como "Después de este mes".
+   - Los saldos a favor también reciben semana. La planeación los excluye.
+   - Como texto, ordena mal. La app guarda además un orden numérico (1 a 6, y 99 para después del mes).
+   - Es fácil de replicar en PHP con la fecha de corte. Propuesta: la app la calcula también y en cada sincronización la compara con la de SAP. Si una fila no coincide, queda registrado en la sincronización. Con eso el análisis histórico es reproducible sin dejar de respetar el valor de SAP.
+
+**Vista 2**
+
+8. **Solo entra el lado del cliente.** Una compensación cliente-proveedor trae solo la línea del cliente. Por eso una conciliación no siempre suma cero en la vista.
+9. **El signo viene de la línea contable.** Factura positiva, recibo negativo, nota crédito negativa. Recaudo de una línea de recibo = `-ValorRecaudado`.
+10. **`ObjType` y `EsRecibo` salen de columnas distintas.** `ObjType` es `JDT1.TransType`; `EsRecibo` mira `ITR1.SrcObjTyp`. Deberían coincidir; la Fase 2 lo verifica.
+11. **`EsRecibo = 'Y'` marca toda la conciliación**, incluidas las líneas de facturas y notas crédito. Confirmado.
+12. **Recibos anulados (riesgo alto).** En B1, al anular un recibo de caja se anula su conciliación original (sale de la vista por el filtro `Canceled = 'N'`) y se crea una conciliación nueva entre el asiento del recibo y el asiento de anulación. Ese asiento de anulación también es `TransType 24`. La conciliación nueva entra a la vista con `EsRecibo = 'Y'` y con la línea original del recibo en negativo. Una regla de "sumar líneas 24 negativas" contaría como recaudo un recibo anulado. La vista para la app trae `ReciboAnulado` (`ORCT.Canceled`) para excluirlo. Hay que confirmarlo con un recibo anulado real.
+13. **Faltan campos para controlar.** No hay `LineSeq` (llave real de `ITR1`), ni el importe de la línea (para el tope en conciliaciones por partes), ni la fecha del recibo, ni el tipo de conciliación.
+14. **Una conciliación anulada desaparece.** Por el filtro `Canceled = 'N'`, la app no puede distinguir entre "se anuló" y "no se leyó". La vista para la app quita el filtro y trae el estado.
 
 **Decidido: módulo dentro de GestProy.** El recaudo se construye como un módulo nuevo de esta app, al lado del de proyectos. Se reutilizan autenticación (Fortify), roles y permisos (spatie, con los enums `Role` y `Permission`), `audit_logs`, el layout de Flux y el calendario de festivos de Colombia. Lo propio del módulo va separado:
 
@@ -58,7 +94,7 @@ La misma clasificación se puede correr contra `FechaEstimadaRecaudo` en vez de 
 
 Ojo con los saldos a favor: casi siempre son pagos a cuenta o notas crédito sin aplicar. Cuando se concilien más adelante van a generar movimientos en la Vista 2 con fecha de conciliación posterior a la entrada real del dinero. Esto pega directo en el cálculo del recaudo (punto 4).
 
-`SemanaSugerida`: la respetamos tal cual llega. Para saber qué pasa con documentos cuya fecha estimada cae fuera del mes en curso (vencidos de meses anteriores, o del mes siguiente) necesito ver el SQL. Más adelante conviene pasar esa regla a PHP para que un análisis de un mes pasado sea reproducible. Mientras tanto guardamos el valor que entregó SAP junto con la fecha de sincronización.
+`SemanaSugerida`: se guarda tal cual llega, junto con la fecha de corte. Cómo se calcula y sus particularidades están en el hallazgo 7 del punto 0.1.
 
 ## 2. ¿Qué nos da la Vista 2 (movimientos de conciliación)?
 
@@ -82,13 +118,14 @@ Casos que hay que distinguir:
 | Recibo paga una factura | 1 línea 24 + 1 línea 13 | Sí, el valor de la línea 24 |
 | Recibo paga varias facturas | 1 línea 24 + N líneas 13 | Sí, una sola vez, la línea 24 |
 | Pago parcial | Igual, con valor menor al de la factura | Sí, el valor conciliado |
+| Pago a cuenta todavía sin aplicar | No sale en la Vista 2. Sale en la Vista 1 como saldo a favor tipo 24 | Entró dinero, pero con la regla por fecha de conciliación no cuenta hasta que se aplique |
 | Pago a cuenta conciliado después | Línea 24 en una conciliación con fecha posterior al pago | Sí, pero la fecha de entrada del dinero es otra (ver 4) |
 | Un pago a cuenta conciliado en varias partes | La misma `ClaveUnica` del recibo en varias `ReconNum` | Sí, una vez por conciliación, sin pasarse del valor del recibo |
 | Nota crédito contra factura | Líneas 14 y 13, `EsRecibo = N` | No |
 | Asiento manual contra factura | Líneas 30 y 13, `EsRecibo = N` | No, salvo que finanzas diga otra cosa |
 | Recibo + nota crédito + factura en la misma conciliación | Líneas 24, 14 y 13, `EsRecibo = Y` | Solo la parte de la línea 24 |
 | Anticipo (factura de anticipo 203) | Recibo contra 203, luego 203 contra 13 | El recibo sí; la segunda conciliación no |
-| Anulación del recibo | La conciliación original queda `Canceled = 'Y'` y sale de la vista; aparece una nueva entre el recibo y el asiento de anulación | No. Y la nueva tiene línea 24, así que `EsRecibo = Y`. Peligro |
+| Anulación del recibo | La conciliación original queda `Canceled = 'Y'` y sale de la vista; aparece una nueva entre el recibo y su asiento de anulación, las dos líneas tipo 24 | No. Pero la línea del recibo sale negativa con `EsRecibo = Y`. Ver hallazgo 12 |
 | Retenciones (retefuente, reteIVA, reteICA) | La línea del recibo contra el cliente va por el bruto | Hay que decidir si la retención cuenta como recaudo |
 
 ## 3. ¿Cómo se relacionan las dos vistas?
@@ -106,25 +143,44 @@ erDiagram
 - `ReconNum` agrupa las líneas de una misma conciliación.
 - Una `ClaveUnica` puede salir en varias `ReconNum` (pagos parciales, pagos a cuenta aplicados por partes). No sirve sola como llave.
 
-Llave de la Vista 2: `(ReconNum, ClaveUnica)`, verificando en la Fase 2 que no haya repetidos. La llave real de SAP es `ITR1 (ReconNum, LineSeq)`. Si se puede, propongo agregar `LineSeq` a la vista y usar esa.
+Llave de la Vista 2: la real de SAP es `ITR1 (ReconNum, LineSeq)` y la vista para la app la trae. Con la vista original toca usar `(ReconNum, ClaveUnica)`, y la Fase 2 verifica que no tenga repetidos.
 
 ## 4. ¿Cómo identificar correctamente el recaudo?
 
 Regla propuesta, versión 1, para validar con datos reales en la Fase 2:
 
-> El recaudo de un período es la suma de `ABS(ValorRecaudado)` de las líneas de la Vista 2 con `ObjType = 24` (lado del recibo, crédito al cliente), en conciliaciones vigentes, que no sean conciliaciones de anulación, con fecha de referencia dentro del período.
+> El recaudo de un período es la suma de `-ValorRecaudado` de las líneas de la Vista 2 con `ObjType = 24` y `ValorRecaudado < 0` (el lado crédito del recibo), en conciliaciones vigentes, de recibos no anulados, con fecha de referencia dentro del período.
 
-Además:
+En SQL sobre la vista para la app, para que se entienda exacto:
 
-1. Se cuenta la línea del recibo, no la de la factura. Así un recibo que paga 10 facturas cuenta una vez.
-2. Se excluyen conciliaciones sin línea 24 (`EsRecibo = N`): notas crédito, asientos, compensaciones.
-3. Se excluyen conciliaciones de anulación. Para eso necesito `OITR.ReconType` o la marca de anulación del recibo (`ORCT.Canceled`).
-4. Por cada recibo, la suma de lo contado en todas sus conciliaciones no puede pasar del valor del recibo. Si pasa, se marca para revisión y no entra al indicador.
-5. Cada valor contado queda guardado con la regla que lo incluyó y su versión. Cada valor excluido queda con el motivo. Desde el dashboard se llega hasta la línea SAP.
+```sql
+SELECT SUM(-"ValorRecaudado")
+FROM VW_MOVIMIENTOS_RECAUDO_APP
+WHERE "ObjType" = 24
+  AND "ValorRecaudado" < 0
+  AND "ConciliacionAnulada" = 'N'
+  AND IFNULL("ReciboAnulado", 'N') = 'N'
+  AND "FechaRecaudo" BETWEEN :inicio AND :fin;
+```
+
+En la app no se calcula así de una vez: cada línea pasa por el clasificador y queda en `collection_entries` incluida o excluida con su motivo. Reglas, en orden:
+
+| # | Regla | Si no se cumple |
+|---|---|---|
+| R1 | `ObjType = 24` | Excluida: "no es recibo" (factura, nota crédito, asiento, anticipo) |
+| R2 | `ValorRecaudado < 0` | Excluida: "lado débito del recibo" (asiento de anulación u otro débito tipo 24) |
+| R3 | Conciliación vigente | Excluida: "conciliación anulada" |
+| R4 | Recibo no anulado | Excluida: "recibo anulado" |
+| R5 | Lo contado del mismo recibo en todas sus conciliaciones no pasa de `ABS(ImporteLinea)` | En revisión: no entra al indicador hasta que alguien la resuelva |
+| R6 | Cliente existe y es tipo C | Ya lo garantiza la vista |
+
+Con esto, un recibo que paga 10 facturas cuenta una vez (R1), una nota crédito nunca cuenta (R1), y un recibo anulado no cuenta ni por su conciliación original (R3) ni por la de anulación (R4). Cada valor queda con la regla y la versión que lo decidió. Desde el dashboard se llega hasta la línea SAP.
+
+Con la vista original, sin `ReciboAnulado`, R4 no se puede aplicar. Por eso la regla definitiva depende de que se apruebe la vista para la app.
 
 Dos decisiones de negocio que cambian el número:
 
-- **Fecha del recaudo.** La regla base usa `FechaRecaudo` (fecha de conciliación). Pero un pago a cuenta que entra el 28 de marzo y se concilia el 3 de abril quedaría en abril. La fecha del dinero es `ORCT.DocDate`, que la vista no trae. Hay que elegir: fecha de conciliación (lo que pide el documento hoy) o fecha del recibo.
+- **Fecha del recaudo.** La regla base usa `FechaRecaudo` (fecha de conciliación). Un pago a cuenta que entra el 28 de marzo y se concilia el 3 de abril queda en abril, y uno que nunca se aplica no cuenta nunca. La vista para la app trae `FechaRecibo` (`ORCT.DocDate`), así que la app puede medir con cualquiera de las dos. Hay que elegir.
 - **Retenciones y descuentos.** ¿El recaudo es el bruto aplicado a la factura o el neto que entró al banco?
 
 ## 5. Riesgos de duplicidad o doble conteo
@@ -134,8 +190,9 @@ Dos decisiones de negocio que cambian el número:
 | Doble conteo factura + recibo | Sumar todas las líneas de una conciliación con `EsRecibo = Y` | Solo contar líneas `ObjType = 24` |
 | Recaudo neto en cero | Sumar `ValorRecaudado` con signo | Contar solo el lado del recibo, en valor absoluto |
 | Mismo recibo en varias conciliaciones | Pago a cuenta aplicado por partes | Llave `(ReconNum, ClaveUnica)` y tope por recibo |
-| Recaudo inflado por anulaciones | La conciliación de anulación tiene línea 24 | Excluir por `ReconType` o por recibo anulado |
-| Recaudos que "desaparecen" | La vista filtra `Canceled = 'N'`; la conciliación anulada ya no sale | La sincronización detecta faltantes y los marca anulados, sin borrar |
+| Recaudo inflado por anulaciones | La conciliación de anulación trae la línea del recibo en negativo con `EsRecibo = Y` | R4: excluir recibos con `ReciboAnulado = 'Y'` |
+| Recaudos que "desaparecen" | La vista original filtra `Canceled = 'N'`; la conciliación anulada ya no sale | La vista para la app trae el estado. Mientras se use la original, la sincronización marca como anuladas las filas que faltan en la ventana, sin borrar |
+| Documentos contados dos veces en cartera | Facturas a cuotas: varias líneas, mismo `Documento` | Contar documentos por `(ObjType, DocEntry)`; sumar saldos por `ClaveUnica` |
 | Cambia un mes ya cerrado | Anulación o conciliación tardía con fecha vieja | Cierre de período: lo cerrado queda congelado y la novedad sale como ajuste en el mes en que se detecta |
 | Join uno a muchos | Unir V2 con V1 o con clientes antes de agrupar | Agrupar primero, unir después. Pruebas que comparan totales contra SAP |
 | Sincronizaciones repetidas | Reintentos, ejecuciones manuales simultáneas | Upsert por llave natural, lock por fuente, hash de fila |
@@ -157,38 +214,38 @@ Mi recomendación: **A**, con `ACRD` para el histórico. Es más simple, se pued
 
 ## 7. Campos adicionales que conviene agregar
 
-Todo esto son propuestas de cambio a las vistas. No toco nada hasta que se aprueben. Ninguna escribe en SAP, solo agregan columnas de lectura.
+Las propuestas están escritas como SQL completo en `docs/recaudo/sql/*-app.sql`, con cada cambio marcado y comentado. Son **vistas nuevas**: las originales siguen igual porque alimentan el Excel. Ninguna escribe en SAP. No se crean en HANA hasta que se aprueben.
 
-**Vista 2:**
+**Vista 2 para la app** (`vista-2-movimientos-recaudo-app.sql`):
 
 | Campo | Origen | Para qué |
 |---|---|---|
 | `LineSeq` | `ITR1.LineSeq` | Llave real de la línea de conciliación |
-| `IsCredit` | `ITR1.IsCredit` | Saber el lado sin depender del signo calculado |
-| `ReconSum` sin signo | `ITR1.ReconSum` | Validar el signo de `ValorRecaudado` |
-| `ReconType` | `OITR.ReconType` | Excluir anulaciones y clasificar |
-| `Canceled`, `CancelAbs` | `OITR` | Quitar el filtro `Canceled = 'N'` y traer el estado. Así la anulación se ve, no se infiere |
-| `CreateDate` de la conciliación | `OITR.CreateDate` | Marca de agua para la carga incremental |
-| `FechaDocumento` | `ORCT.DocDate` para líneas 24 | Fecha real del dinero |
-| `ReciboAnulado` | `ORCT.Canceled` | Excluir recibos anulados |
-| `SlpCode` | `OCRD.SlpCode` | Solo como dato de control, no para atribuir |
-| Cuenta contable | `ITR1.Account` o `JDT1.Account` | Separar cartera, anticipos y otras cuentas asociadas |
-| `WTSum`, `CashDisSum` | `ITR1` | Si se decide que el recaudo es neto |
+| `ConciliacionAnulada` | `OITR.Canceled`, quitando el filtro | La anulación se ve, no se infiere |
+| `TipoConciliacion` | `OITR.ReconType` | Clasificar y revisar casos raros |
+| `FechaCreacionConciliacion` | `OITR.CreateDate` | Marca de agua para la carga incremental |
+| `NumeroRecibo`, `FechaRecibo`, `ReciboAnulado` | `ORCT` para líneas tipo 24 | Fecha real del dinero y regla R4 |
+| `ImporteLinea` | `JDT1.Debit - Credit` | Tope de la regla R5 |
+| `ValorConciliado`, `IsCredit` | `ITR1.ReconSum`, `ITR1.IsCredit` | Control del signo |
+| `Cuenta` | `JDT1.Account` | Separar cartera de anticipos |
+| `SlpCodeActual` | `OCRD.SlpCode` | Solo control, no atribución |
 
-**Vista 1:**
+**Vista 1 para la app** (`vista-1-cartera-pendiente-app.sql`):
 
-| Campo | Origen | Para qué |
-|---|---|---|
-| `SlpCode` | `OCRD.SlpCode` | Llave numérica del ejecutivo |
-| `SlpCode` del documento | `OINV/ORIN/ODPI.SlpCode` | Solo si se elige la atribución B |
-| Cuenta contable | `JDT1.Account` | Saber si es cartera, anticipo u otra cuenta |
-| Moneda y saldo en moneda extranjera | `JDT1.FCCurrency`, `BalFcDeb - BalFcCred` | Si hay clientes en USD |
+| Campo o cambio | Para qué |
+|---|---|
+| `SlpCode` | Llave numérica del ejecutivo |
+| `Cuenta` | Saber si es cartera, anticipo u otra cuenta |
+| `FechaCorte` | La fecha con que SAP calculó días y semana, en cada fila |
+| Facturas de anticipo (`ODPI`) | Hoy salen como "Saldo inicial" con número de asiento |
+| `Otro tipo <n>` en vez de "Saldo inicial" | No esconder tipos no contemplados |
+| `MonedaSN`, `SaldoAbiertoME` | Solo si hay clientes en moneda extranjera |
 
-**Vistas nuevas pequeñas:**
+**Vistas maestras** (`vistas-maestras-app.sql`): ejecutivos (`OSLP`), clientes (`OCRD`) e historial de ejecutivo por cliente (`ACRD`).
 
-- Ejecutivos: `OSLP (SlpCode, SlpName, Active)`.
-- Clientes: `OCRD (CardCode, CardName, SlpCode, CardType, frozenFor)` filtrado a clientes.
-- Historial de ejecutivo: `ACRD (CardCode, SlpCode, UpdateDate, LogInstanc)`.
+**Retenciones.** Si finanzas decide que el recaudo es neto de retenciones, hay que agregar el detalle de retenciones del recibo. No lo incluí todavía porque depende de esa respuesta y de cómo estén configuradas en esta base.
+
+**Si se elige la atribución B** (por documento), hay que agregar a la Vista 2 el `SlpCode` del documento origen (`OINV`, `ODPI`).
 
 ## 8. Estructura PostgreSQL
 
@@ -348,91 +405,186 @@ Decisiones:
 
 Datos y accesos:
 
-11. El texto SQL de las dos vistas.
+11. ~~El texto SQL de las dos vistas.~~ Recibido el 2026-12-03.
 12. Usuario HANA de solo lectura, o acceso al Service Layer.
-13. Autorización para agregar los campos del punto 7 y para leer `ACRD`.
+13. Aprobación para crear en HANA las vistas nuevas del punto 7 (`*-app.sql`) y para leer `ACRD`.
 14. Un mes ya cerrado con su recaudo oficial, para cuadrar contra el sistema.
 15. Números de documento reales de cada caso de la Fase 2.
 
 ## 12. Fase 2: consultas para validar con datos reales
 
-Estas consultas son solo de lectura. Los nombres de columna de las tablas base hay que confirmarlos contra la versión de SAP instalada.
+Todas son de solo lectura y se corren en HANA Studio sobre el esquema de la compañía. Las que usan `VW_CARTERA_PENDIENTE_RECAUDO` o `VW_MOVIMIENTOS_RECAUDO` suponen que las vistas existen con ese nombre. Si están guardadas como consulta y no como vista, se pega el SQL original como subconsulta en el `FROM`.
 
-Unicidad de la llave propuesta en la Vista 2:
+**Q1. Unicidad de `(ReconNum, ClaveUnica)` en la Vista 2.** Esperado: cero filas.
 
 ```sql
-SELECT "ReconNum", "ClaveUnica", COUNT(*)
+SELECT "ReconNum", "ClaveUnica", COUNT(*) AS veces
 FROM VW_MOVIMIENTOS_RECAUDO
 GROUP BY "ReconNum", "ClaveUnica"
 HAVING COUNT(*) > 1;
 ```
 
-¿Cada conciliación suma cero? Si no, el signo no es el que asumo:
+**Q2. Conciliaciones que no suman cero.** Con el signo ya confirmado, una conciliación que no da cero tiene líneas que no son de clientes (compensación con proveedor) o de otro cliente. Sirve para dimensionar el hallazgo 8.
 
 ```sql
-SELECT "ReconNum", SUM("ValorRecaudado") AS neto, COUNT(*) AS lineas
+SELECT "ReconNum", SUM("ValorRecaudado") AS neto, COUNT(*) AS lineas,
+       MAX("EsRecibo") AS es_recibo
 FROM VW_MOVIMIENTOS_RECAUDO
 GROUP BY "ReconNum"
-HAVING ABS(SUM("ValorRecaudado")) > 1;
+HAVING ABS(SUM("ValorRecaudado")) > 1
+ORDER BY ABS(SUM("ValorRecaudado")) DESC;
 ```
 
-Composición de las conciliaciones con recibo: ¿cuántas mezclan recibo con notas crédito o asientos?
+**Q3. Composición de las conciliaciones con recibo.** ¿Cuántas mezclan recibo con notas crédito, asientos o anticipos?
 
 ```sql
-SELECT "ReconNum",
-       STRING_AGG(TO_VARCHAR("ObjType"), ',' ORDER BY "ObjType") AS tipos,
-       SUM(CASE WHEN "ObjType" = 24 THEN "ValorRecaudado" END) AS lado_recibo
-FROM VW_MOVIMIENTOS_RECAUDO
-WHERE "EsRecibo" = 'Y'
-GROUP BY "ReconNum";
+SELECT tipos, COUNT(*) AS conciliaciones, SUM(lado_recibo) AS recaudo
+FROM (
+    SELECT "ReconNum",
+           STRING_AGG(TO_VARCHAR("ObjType"), ',' ORDER BY "ObjType") AS tipos,
+           SUM(lado_recibo) AS lado_recibo
+    FROM (
+        SELECT "ReconNum", "ObjType",
+               SUM(CASE WHEN "ObjType" = 24 AND "ValorRecaudado" < 0
+                        THEN -"ValorRecaudado" ELSE 0 END) AS lado_recibo
+        FROM VW_MOVIMIENTOS_RECAUDO
+        WHERE "EsRecibo" = 'Y'
+        GROUP BY "ReconNum", "ObjType"
+    )
+    GROUP BY "ReconNum"
+)
+GROUP BY tipos
+ORDER BY conciliaciones DESC;
 ```
 
-Recibos que aparecen en más de una conciliación (pagos a cuenta aplicados por partes):
+**Q4. `ObjType` contra `SrcObjTyp`** (hallazgo 10). Esperado: cero filas.
 
 ```sql
-SELECT "ClaveUnica", COUNT(DISTINCT "ReconNum") AS conciliaciones,
-       SUM(ABS("ValorRecaudado")) AS aplicado
-FROM VW_MOVIMIENTOS_RECAUDO
-WHERE "ObjType" = 24
-GROUP BY "ClaveUnica"
-HAVING COUNT(DISTINCT "ReconNum") > 1;
+SELECT R."ReconNum", R."LineSeq", R."SrcObjTyp", T."TransType"
+FROM "ITR1" R
+INNER JOIN "JDT1" T ON T."TransId" = R."TransId" AND T."Line_ID" = R."TransRowId"
+WHERE R."SrcObjTyp" <> CAST(T."TransType" AS NVARCHAR(20));
 ```
 
-Tipos de conciliación presentes, para identificar las de anulación (tablas base):
+**Q5. Recibos anulados que siguen en una conciliación vigente** (hallazgo 12). Si devuelve filas, se confirma el riesgo y `TipoConciliacion` muestra qué tipo usa SAP para la anulación.
 
 ```sql
-SELECT T0."ReconType", T0."Canceled", COUNT(*)
-FROM OITR T0
-GROUP BY T0."ReconType", T0."Canceled";
+SELECT R."ReconNum", O."ReconType", O."ReconDate",
+       T."TransId", T."Line_ID", (T."Debit" - T."Credit") AS importe_linea,
+       R."ReconSum", RC."DocNum", RC."DocDate"
+FROM "ITR1" R
+INNER JOIN "OITR" O  ON O."ReconNum" = R."ReconNum" AND O."Canceled" = 'N'
+INNER JOIN "JDT1" T  ON T."TransId"  = R."TransId"  AND T."Line_ID" = R."TransRowId"
+INNER JOIN "ORCT" RC ON T."TransType" = 24 AND RC."DocEntry" = T."CreatedBy"
+WHERE RC."Canceled" = 'Y'
+ORDER BY RC."DocNum", R."ReconNum";
 ```
 
-Recibos anulados cuya línea 24 sigue en una conciliación vigente:
+**Q6. Tipos de conciliación con recibo.** Muestra qué valores de `ReconType` existen en esta base y cuánto pesa cada uno.
 
 ```sql
-SELECT T1."ReconNum", T1."TransId", T1."TransRowId", R."DocNum", R."DocDate"
-FROM ITR1 T1
-JOIN OITR T0 ON T0."ReconNum" = T1."ReconNum" AND T0."Canceled" = 'N'
-JOIN ORCT R ON R."TransId" = T1."TransId"
-WHERE T1."SrcObjTyp" = '24' AND R."Canceled" = 'Y';
+SELECT O."ReconType", O."Canceled", COUNT(DISTINCT O."ReconNum") AS conciliaciones
+FROM "OITR" O
+WHERE EXISTS (SELECT 1 FROM "ITR1" X
+              WHERE X."ReconNum" = O."ReconNum" AND X."SrcObjTyp" = '24')
+GROUP BY O."ReconType", O."Canceled"
+ORDER BY 1, 2;
 ```
 
-Diferencia entre fecha del recibo y fecha de conciliación (mide el impacto de la pregunta 1):
+**Q7. Recibos aplicados en varias conciliaciones contra su importe** (regla R5). Si `aplicado > importe`, hay algo que la regla tiene que atrapar.
 
 ```sql
-SELECT T0."ReconNum", T0."ReconDate", R."DocDate",
-       DAYS_BETWEEN(R."DocDate", T0."ReconDate") AS dias, T1."ReconSum"
-FROM ITR1 T1
-JOIN OITR T0 ON T0."ReconNum" = T1."ReconNum" AND T0."Canceled" = 'N'
-JOIN ORCT R ON R."TransId" = T1."TransId"
-WHERE T1."SrcObjTyp" = '24'
-  AND MONTH(T0."ReconDate") <> MONTH(R."DocDate");
+SELECT V."ClaveUnica", COUNT(DISTINCT V."ReconNum") AS conciliaciones,
+       SUM(-V."ValorRecaudado") AS aplicado,
+       MAX(T."Credit" - T."Debit") AS importe
+FROM VW_MOVIMIENTOS_RECAUDO V
+INNER JOIN "JDT1" T
+        ON CAST(T."TransId" AS NVARCHAR(20)) || '-' || CAST(T."Line_ID" AS NVARCHAR(10)) = V."ClaveUnica"
+WHERE V."ObjType" = 24 AND V."ValorRecaudado" < 0
+GROUP BY V."ClaveUnica"
+HAVING COUNT(DISTINCT V."ReconNum") > 1
+ORDER BY aplicado - importe DESC;
 ```
 
-Con los resultados armamos un caso por escenario (factura pagada parcial, pagada completa, recibo con varias facturas, nota crédito, conciliación parcial, anulación, anticipo, retención), cada uno con su documento real, lo que SAP muestra y lo que el sistema debería contar. Esos casos se vuelven pruebas automáticas del `CollectionClassifier` antes de pasar al cálculo definitivo.
+**Q8. Fecha del recibo contra fecha de conciliación** (pregunta 1 de finanzas). Cuánto recaudo cambiaría de mes según la regla.
+
+```sql
+SELECT YEAR(RC."DocDate") AS anio_recibo, MONTH(RC."DocDate") AS mes_recibo,
+       YEAR(O."ReconDate") AS anio_concil, MONTH(O."ReconDate") AS mes_concil,
+       COUNT(*) AS lineas, SUM(R."ReconSum") AS valor
+FROM "ITR1" R
+INNER JOIN "OITR" O  ON O."ReconNum" = R."ReconNum" AND O."Canceled" = 'N'
+INNER JOIN "JDT1" T  ON T."TransId"  = R."TransId"  AND T."Line_ID" = R."TransRowId"
+INNER JOIN "OCRD" C  ON C."CardCode" = T."ShortName" AND C."CardType" = 'C'
+INNER JOIN "ORCT" RC ON T."TransType" = 24 AND RC."DocEntry" = T."CreatedBy"
+WHERE T."Credit" > 0 AND RC."Canceled" = 'N'
+  AND (YEAR(RC."DocDate") <> YEAR(O."ReconDate") OR MONTH(RC."DocDate") <> MONTH(O."ReconDate"))
+GROUP BY YEAR(RC."DocDate"), MONTH(RC."DocDate"), YEAR(O."ReconDate"), MONTH(O."ReconDate")
+ORDER BY 1, 2, 3, 4;
+```
+
+**Q9. Pagos a cuenta sin aplicar.** Dinero que ya entró y que con la regla por fecha de conciliación todavía no cuenta.
+
+```sql
+SELECT YEAR("FechaContabilizacion") AS anio, MONTH("FechaContabilizacion") AS mes,
+       COUNT(*) AS recibos, SUM(-"SaldoAbierto") AS sin_aplicar
+FROM VW_CARTERA_PENDIENTE_RECAUDO
+WHERE "ObjType" = 24 AND "SaldoAbierto" < 0
+GROUP BY YEAR("FechaContabilizacion"), MONTH("FechaContabilizacion")
+ORDER BY 1, 2;
+```
+
+**Q10. Documentos con varias líneas en la Vista 1** (hallazgo 2).
+
+```sql
+SELECT "ObjType", "DocEntry", MAX("Documento") AS documento, COUNT(*) AS lineas
+FROM VW_CARTERA_PENDIENTE_RECAUDO
+GROUP BY "ObjType", "DocEntry"
+HAVING COUNT(*) > 1;
+```
+
+**Q11. Clientes sin ejecutivo** (hallazgo 1).
+
+```sql
+SELECT C."SlpCode", V."SlpName", COUNT(*) AS clientes
+FROM "OCRD" C
+LEFT JOIN "OSLP" V ON V."SlpCode" = C."SlpCode"
+WHERE C."CardType" = 'C' AND (C."SlpCode" IS NULL OR C."SlpCode" = -1)
+GROUP BY C."SlpCode", V."SlpName";
+```
+
+**Q12. Cuentas que aparecen en la cartera** (hallazgo 6 y pregunta 8).
+
+```sql
+SELECT T."Account", A."AcctName", COUNT(*) AS lineas,
+       SUM(T."BalDueDeb" - T."BalDueCred") AS saldo
+FROM "JDT1" T
+INNER JOIN "OCRD" C ON C."CardCode" = T."ShortName" AND C."CardType" = 'C'
+LEFT  JOIN "OACT" A ON A."AcctCode" = T."Account"
+WHERE ROUND(T."BalDueDeb" - T."BalDueCred", 2) <> 0
+GROUP BY T."Account", A."AcctName";
+```
+
+Con los resultados armamos un caso por escenario, cada uno con su documento real, lo que SAP muestra y lo que el sistema debería contar:
+
+| Caso | Fuente para encontrarlo |
+|---|---|
+| Factura pagada completa con un recibo | Q3, tipos `13,24` |
+| Factura pagada en dos recibos (parcial) | Q3 + factura que sale en dos `ReconNum` |
+| Recibo que paga varias facturas | Q3, conciliación con varias líneas 13 |
+| Recibo + nota crédito en la misma conciliación | Q3, tipos `13,14,24` |
+| Nota crédito contra factura, sin recibo | `EsRecibo = 'N'`, tipos `13,14` |
+| Pago a cuenta aplicado después | Q8 |
+| Pago a cuenta aplicado por partes | Q7 |
+| Anticipo | Q3, tipos con 203 |
+| Recibo anulado | Q5 |
+| Recibo con retenciones | Recibo real que finanzas identifique |
+
+Esos casos se vuelven pruebas automáticas del `CollectionClassifier` antes de pasar al cálculo definitivo.
 
 ## 13. Siguiente paso
 
-1. Recibir el SQL de las vistas y ajustar este documento.
+1. Correr Q1 a Q12 y compartir los resultados (o una muestra si son muy grandes).
 2. Respuestas de finanzas a las preguntas 1 a 10.
-3. Correr las consultas del punto 12 y armar los casos de la Fase 2.
-4. Con eso, cerrar la regla de recaudo v1 y pasar a la Fase 3.
+3. Aprobar o ajustar las vistas `*-app.sql`. Hasta que existan, la regla R4 (recibos anulados) no se puede aplicar.
+4. Con eso armo los casos de la Fase 2, cierro la regla de recaudo v1 y paso a la Fase 3.
